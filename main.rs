@@ -27,6 +27,9 @@ const INF: i32 = 30000;
 const MATE_VALUE: i32 = 29000;
 const MATE_BOUND: i32 = 28000;
 
+// Experimental LMR tuning: set to 0 for the original baseline, 1 for one-ply-less reduction.
+const LMR_REDUCTION_OFFSET: i32 = 1;
+
 // --- NNUE Bullet Constants & Structs ---
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
@@ -1700,6 +1703,8 @@ fn negamax(board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: i3
                     }
                     lmr -= (quiet_score / 8192).clamp(-2, 2);
                 }
+                // Reduce the computed LMR amount by one ply to test less-aggressive pruning.
+                lmr -= LMR_REDUCTION_OFFSET;
                 reduction = lmr.clamp(0, new_depth - 1);
             }
             score = -negamax(&next_board, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true, false, state);
