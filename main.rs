@@ -1354,7 +1354,7 @@ impl SearchState {
             }
             let elapsed = self.start_time.elapsed();
             let limit = self.time_limit.saturating_sub(Duration::from_millis(50));
-            if elapsed >= limit {
+            if !self.is_movetime && elapsed >= limit {
                 self.stop.store(true, Ordering::Relaxed);
                 return true;
             }
