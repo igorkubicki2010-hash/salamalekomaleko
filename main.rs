@@ -1338,6 +1338,8 @@ struct SearchState {
     start_time: Instant,
     time_limit: Duration,
     is_movetime: bool,
+    max_depth: usize,
+    node_limit: u64,
 }
 
 impl SearchState {
@@ -1353,6 +1355,12 @@ impl SearchState {
             let elapsed = self.start_time.elapsed();
             let limit = self.time_limit.saturating_sub(Duration::from_millis(50));
             if elapsed >= limit {
+                self.stop.store(true, Ordering::Relaxed);
+                return true;
+            }
+            if self.node_limit > 0
+                && self.global_nodes.load(Ordering::Relaxed) >= self.node_limit
+            {
                 self.stop.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -1799,13 +1807,13 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
     let mut prev_score = 0;
 
     let mut depth = 1;
-    while depth <= 64 {
+    while depth <= state.max_depth {
         let search_depth = if (thread_id % 2 == 1) && (depth % 2 == 0) {
             depth + 1
         } else {
             depth
         };
-        if search_depth > 64 {
+        if search_depth > state.max_depth {
             break;
         }
 
@@ -1876,6 +1884,10 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
         }
 
         if timed_out {
+            break;
+        }
+        if search_depth >= state.max_depth {
+            state.stop.store(true, Ordering::Relaxed);
             break;
         }
 
@@ -2030,9 +2042,25 @@ impl UciEngine {
                     let mut binc = 0u64;
                     let mut movetime = 10000u64;
                     let mut is_movetime = false;
+                    let mut max_depth = 64usize;
+                    let mut node_limit = 0u64;
                     let mut i = 1;
                     while i < tokens.len() {
                         match tokens[i] {
+                            "depth" => {
+                                if i + 1 < tokens.len() {
+                                    if let Ok(d) = tokens[i + 1].parse::<usize>() {
+                                        max_depth = d.clamp(1, 64);
+                                    }
+                                }
+                            }
+                            "nodes" => {
+                                if i + 1 < tokens.len() {
+                                    if let Ok(n) = tokens[i + 1].parse::<u64>() {
+                                        node_limit = n;
+                                    }
+                                }
+                            }
                             "movetime" => {
                                 if i + 1 < tokens.len() {
                                     if let Ok(t) = tokens[i+1].parse::<u64>() {
@@ -2074,7 +2102,8 @@ impl UciEngine {
                         i += 1;
                     }
 
-                    if !is_movetime {
+                    let fixed_limit = max_depth < 64 || node_limit > 0;
+                    if !is_movetime && !fixed_limit {
                         let (t, inc) = if self.board.side == Color::White {
                             (wtime, winc)
                         } else {
@@ -2084,7 +2113,7 @@ impl UciEngine {
                             movetime = (t / 18 + inc * 4 / 5).max(50).min(t.saturating_sub(40));
                         }
                     }
-                    if is_movetime { movetime = movetime.saturating_sub(25); }
+                    if is_movetime && !fixed_limit { movetime = movetime.saturating_sub(25); }
 
                     self.stop_flag.store(false, Ordering::Relaxed);
                     self.global_nodes.store(0, Ordering::Relaxed);
@@ -2130,7 +2159,9 @@ impl UciEngine {
                                 eval_stack: [0; 128],
                                 start_time: Instant::now(),
                                 time_limit: Duration::from_millis(movetime),
-                                is_movetime,
+                                is_movetime: is_movetime || fixed_limit,
+                                max_depth,
+                                node_limit,
                             };
                             search_root(&b_c, &mut state, thread_id)
                         });
@@ -2138,7 +2169,9 @@ impl UciEngine {
                     }
 
                     let deadline = Instant::now() + Duration::from_millis(movetime.saturating_sub(50));
-                    while !self.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while !self.stop_flag.load(Ordering::Relaxed)
+                        && (fixed_limit || Instant::now() < deadline)
+                    {
                         thread::sleep(Duration::from_millis(5));
                     }
                     self.stop_flag.store(true, Ordering::Relaxed);
