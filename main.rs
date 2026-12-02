@@ -2117,6 +2117,7 @@ impl UciEngine {
 
                     self.stop_flag.store(false, Ordering::Relaxed);
                     self.global_nodes.store(0, Ordering::Relaxed);
+                    let search_start = Instant::now();
 
                     let stop_clone = Arc::clone(&self.stop_flag);
                     let tt_clone = Arc::clone(&self.tt);
@@ -2157,7 +2158,7 @@ impl UciEngine {
                                 pv_length: [0; 128],
                                 killers: [[None; 2]; 128],
                                 eval_stack: [0; 128],
-                                start_time: Instant::now(),
+                                start_time: search_start,
                                 time_limit: Duration::from_millis(movetime),
                                 is_movetime: is_movetime || fixed_limit,
                                 max_depth,
@@ -2176,13 +2177,33 @@ impl UciEngine {
                     }
                     self.stop_flag.store(true, Ordering::Relaxed);
 
-                    let mut best_m = None;
-                    for h in handles {
+                    // Prefer the primary worker's completed-iteration move.
+                    // The other Lazy SMP workers assist through the shared TT;
+                    // their join order must not overwrite the primary result.
+                    let mut primary_move = None;
+                    let mut fallback_move = None;
+                    for (thread_id, h) in handles.into_iter().enumerate() {
                         if let Ok(Some(m)) = h.join() {
-                            best_m = Some(m);
+                            if thread_id == 0 {
+                                primary_move = Some(m);
+                            } else if fallback_move.is_none() {
+                                fallback_move = Some(m);
+                            }
                         }
                     }
 
+                    // Every worker flushes its local node batch before returning,
+                    // so this is the final aggregate count after all joins.
+                    let total_nodes = self.global_nodes.load(Ordering::Relaxed);
+                    let elapsed = search_start.elapsed().as_millis();
+                    let nps = if elapsed > 0 {
+                        (total_nodes as u128 * 1000 / elapsed) as u64
+                    } else {
+                        0
+                    };
+                    println!("info nodes {} time {} nps {}", total_nodes, elapsed, nps);
+
+                    let best_m = primary_move.or(fallback_move);
                     let final_move = best_m.or_else(|| {
                         let mut moves = ScoredMoveList::new();
                         self.board.generate_pseudo_legal(&self.tables, &mut moves);
