@@ -1923,6 +1923,7 @@ struct UciEngine {
     tt: Arc<TranspositionTable>,
     stop_flag: Arc<AtomicBool>,
     global_nodes: Arc<AtomicU64>,
+    threads: usize,
 }
 
 impl UciEngine {
@@ -1939,6 +1940,7 @@ impl UciEngine {
             tt,
             stop_flag: Arc::new(AtomicBool::new(false)),
             global_nodes: Arc::new(AtomicU64::new(0)),
+            threads: 6,
         }
     }
 
@@ -1956,7 +1958,19 @@ impl UciEngine {
                 "uci" => {
                     println!("id name Hornet");
                     println!("id author Rust Coder");
+                    println!("option name Threads type spin default 6 min 1 max 6");
                     println!("uciok");
+                }
+                "setoption" => {
+                    if tokens.len() >= 5
+                        && tokens[1].eq_ignore_ascii_case("name")
+                        && tokens[2].eq_ignore_ascii_case("Threads")
+                        && tokens[3].eq_ignore_ascii_case("value")
+                    {
+                        if let Ok(value) = tokens[4].parse::<usize>() {
+                            self.threads = value.clamp(1, 6);
+                        }
+                    }
                 }
                 "isready" => {
                     println!("readyok");
@@ -2084,7 +2098,7 @@ impl UciEngine {
                     let game_history_clone = self.game_history.clone();
 
                     let mut handles = vec![];
-                    for thread_id in 0..6 {
+                    for thread_id in 0..self.threads {
                         let stop_c = Arc::clone(&stop_clone);
                         let tt_c = Arc::clone(&tt_clone);
                         let b_c = board_clone.clone();
