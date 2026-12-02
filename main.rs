@@ -1338,7 +1338,7 @@ struct SearchState {
     start_time: Instant,
     time_limit: Duration,
     is_movetime: bool,
-    max_depth: usize,
+    max_depth: i32,
     node_limit: u64,
 }
 
@@ -1806,7 +1806,7 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
     let mut best_move = None;
     let mut prev_score = 0;
 
-    let mut depth = 1;
+    let mut depth = 1i32;
     while depth <= state.max_depth {
         let search_depth = if (thread_id % 2 == 1) && (depth % 2 == 0) {
             depth + 1
@@ -2042,14 +2042,14 @@ impl UciEngine {
                     let mut binc = 0u64;
                     let mut movetime = 10000u64;
                     let mut is_movetime = false;
-                    let mut max_depth = 64usize;
+                    let mut max_depth = 64i32;
                     let mut node_limit = 0u64;
                     let mut i = 1;
                     while i < tokens.len() {
                         match tokens[i] {
                             "depth" => {
                                 if i + 1 < tokens.len() {
-                                    if let Ok(d) = tokens[i + 1].parse::<usize>() {
+                                    if let Ok(d) = tokens[i + 1].parse::<i32>() {
                                         max_depth = d.clamp(1, 64);
                                     }
                                 }
