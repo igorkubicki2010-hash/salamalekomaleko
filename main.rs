@@ -27,6 +27,9 @@ const INF: i32 = 30000;
 const MATE_VALUE: i32 = 29000;
 const MATE_BOUND: i32 = 28000;
 
+// Experimental LMR tuning: set to 0 for the original baseline, 1 for one-ply-less reduction.
+const LMR_REDUCTION_OFFSET: i32 = 1;
+
 // --- NNUE Bullet Constants & Structs ---
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
@@ -1335,6 +1338,8 @@ struct SearchState {
     start_time: Instant,
     time_limit: Duration,
     is_movetime: bool,
+    max_depth: i32,
+    node_limit: u64,
 }
 
 impl SearchState {
@@ -1349,7 +1354,13 @@ impl SearchState {
             }
             let elapsed = self.start_time.elapsed();
             let limit = self.time_limit.saturating_sub(Duration::from_millis(50));
-            if elapsed >= limit {
+            if !self.is_movetime && elapsed >= limit {
+                self.stop.store(true, Ordering::Relaxed);
+                return true;
+            }
+            if self.node_limit > 0
+                && self.global_nodes.load(Ordering::Relaxed) >= self.node_limit
+            {
                 self.stop.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -1700,6 +1711,8 @@ fn negamax(board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: i3
                     }
                     lmr -= (quiet_score / 8192).clamp(-2, 2);
                 }
+                // Reduce the computed LMR amount by one ply to test less-aggressive pruning.
+                lmr -= LMR_REDUCTION_OFFSET;
                 reduction = lmr.clamp(0, new_depth - 1);
             }
             score = -negamax(&next_board, new_depth - reduction, -alpha - 1, -alpha, ply + 1, true, false, state);
@@ -1793,14 +1806,14 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
     let mut best_move = None;
     let mut prev_score = 0;
 
-    let mut depth = 1;
-    while depth <= 64 {
+    let mut depth = 1i32;
+    while depth <= state.max_depth {
         let search_depth = if (thread_id % 2 == 1) && (depth % 2 == 0) {
             depth + 1
         } else {
             depth
         };
-        if search_depth > 64 {
+        if search_depth > state.max_depth {
             break;
         }
 
@@ -1873,6 +1886,10 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
         if timed_out {
             break;
         }
+        if search_depth >= state.max_depth {
+            state.stop.store(true, Ordering::Relaxed);
+            break;
+        }
 
         depth += 1;
     }
@@ -1918,6 +1935,7 @@ struct UciEngine {
     tt: Arc<TranspositionTable>,
     stop_flag: Arc<AtomicBool>,
     global_nodes: Arc<AtomicU64>,
+    threads: usize,
 }
 
 impl UciEngine {
@@ -1934,6 +1952,7 @@ impl UciEngine {
             tt,
             stop_flag: Arc::new(AtomicBool::new(false)),
             global_nodes: Arc::new(AtomicU64::new(0)),
+            threads: 6,
         }
     }
 
@@ -1951,7 +1970,19 @@ impl UciEngine {
                 "uci" => {
                     println!("id name Hornet");
                     println!("id author Rust Coder");
+                    println!("option name Threads type spin default 6 min 1 max 6");
                     println!("uciok");
+                }
+                "setoption" => {
+                    if tokens.len() >= 5
+                        && tokens[1].eq_ignore_ascii_case("name")
+                        && tokens[2].eq_ignore_ascii_case("Threads")
+                        && tokens[3].eq_ignore_ascii_case("value")
+                    {
+                        if let Ok(value) = tokens[4].parse::<usize>() {
+                            self.threads = value.clamp(1, 6);
+                        }
+                    }
                 }
                 "isready" => {
                     println!("readyok");
@@ -2011,9 +2042,25 @@ impl UciEngine {
                     let mut binc = 0u64;
                     let mut movetime = 10000u64;
                     let mut is_movetime = false;
+                    let mut max_depth = 64i32;
+                    let mut node_limit = 0u64;
                     let mut i = 1;
                     while i < tokens.len() {
                         match tokens[i] {
+                            "depth" => {
+                                if i + 1 < tokens.len() {
+                                    if let Ok(d) = tokens[i + 1].parse::<i32>() {
+                                        max_depth = d.clamp(1, 64);
+                                    }
+                                }
+                            }
+                            "nodes" => {
+                                if i + 1 < tokens.len() {
+                                    if let Ok(n) = tokens[i + 1].parse::<u64>() {
+                                        node_limit = n;
+                                    }
+                                }
+                            }
                             "movetime" => {
                                 if i + 1 < tokens.len() {
                                     if let Ok(t) = tokens[i+1].parse::<u64>() {
@@ -2055,7 +2102,8 @@ impl UciEngine {
                         i += 1;
                     }
 
-                    if !is_movetime {
+                    let fixed_limit = max_depth < 64 || node_limit > 0;
+                    if !is_movetime && !fixed_limit {
                         let (t, inc) = if self.board.side == Color::White {
                             (wtime, winc)
                         } else {
@@ -2065,10 +2113,11 @@ impl UciEngine {
                             movetime = (t / 18 + inc * 4 / 5).max(50).min(t.saturating_sub(40));
                         }
                     }
-                    if is_movetime { movetime = movetime.saturating_sub(25); }
+                    if is_movetime && !fixed_limit { movetime = movetime.saturating_sub(25); }
 
                     self.stop_flag.store(false, Ordering::Relaxed);
                     self.global_nodes.store(0, Ordering::Relaxed);
+                    let search_start = Instant::now();
 
                     let stop_clone = Arc::clone(&self.stop_flag);
                     let tt_clone = Arc::clone(&self.tt);
@@ -2079,7 +2128,7 @@ impl UciEngine {
                     let game_history_clone = self.game_history.clone();
 
                     let mut handles = vec![];
-                    for thread_id in 0..6 {
+                    for thread_id in 0..self.threads {
                         let stop_c = Arc::clone(&stop_clone);
                         let tt_c = Arc::clone(&tt_clone);
                         let b_c = board_clone.clone();
@@ -2109,9 +2158,11 @@ impl UciEngine {
                                 pv_length: [0; 128],
                                 killers: [[None; 2]; 128],
                                 eval_stack: [0; 128],
-                                start_time: Instant::now(),
+                                start_time: search_start,
                                 time_limit: Duration::from_millis(movetime),
-                                is_movetime,
+                                is_movetime: is_movetime || fixed_limit,
+                                max_depth,
+                                node_limit,
                             };
                             search_root(&b_c, &mut state, thread_id)
                         });
@@ -2119,18 +2170,40 @@ impl UciEngine {
                     }
 
                     let deadline = Instant::now() + Duration::from_millis(movetime.saturating_sub(50));
-                    while !self.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while !self.stop_flag.load(Ordering::Relaxed)
+                        && (fixed_limit || Instant::now() < deadline)
+                    {
                         thread::sleep(Duration::from_millis(5));
                     }
                     self.stop_flag.store(true, Ordering::Relaxed);
 
-                    let mut best_m = None;
-                    for h in handles {
+                    // Prefer the primary worker's completed-iteration move.
+                    // The other Lazy SMP workers assist through the shared TT;
+                    // their join order must not overwrite the primary result.
+                    let mut primary_move = None;
+                    let mut fallback_move = None;
+                    for (thread_id, h) in handles.into_iter().enumerate() {
                         if let Ok(Some(m)) = h.join() {
-                            best_m = Some(m);
+                            if thread_id == 0 {
+                                primary_move = Some(m);
+                            } else if fallback_move.is_none() {
+                                fallback_move = Some(m);
+                            }
                         }
                     }
 
+                    // Every worker flushes its local node batch before returning,
+                    // so this is the final aggregate count after all joins.
+                    let total_nodes = self.global_nodes.load(Ordering::Relaxed);
+                    let elapsed = search_start.elapsed().as_millis();
+                    let nps = if elapsed > 0 {
+                        (total_nodes as u128 * 1000 / elapsed) as u64
+                    } else {
+                        0
+                    };
+                    println!("info nodes {} time {} nps {}", total_nodes, elapsed, nps);
+
+                    let best_m = primary_move.or(fallback_move);
                     let final_move = best_m.or_else(|| {
                         let mut moves = ScoredMoveList::new();
                         self.board.generate_pseudo_legal(&self.tables, &mut moves);
