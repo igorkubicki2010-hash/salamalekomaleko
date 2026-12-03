@@ -1694,13 +1694,29 @@ fn negamax(board: &Board, mut depth: i32, mut alpha: i32, mut beta: i32, ply: i3
             score = -negamax(&next_board, new_depth, -beta, -alpha, ply + 1, false, is_pv, state);
         } else {
             let mut reduction = 0;
-            if depth >= 3 && moves_searched >= 3 && !in_check && !is_cap && !is_promo {
+            let moving_piece = board.mailbox[m.from()] as usize;
+            let enemy_king_sq = if board.side == Color::White {
+                board.black_king_sq
+            } else {
+                board.white_king_sq
+            };
+            let queen_near_enemy_king =
+                moving_piece == Piece::Queen as usize
+                && (m.to() % 8).abs_diff(enemy_king_sq % 8) <= 2
+                && (m.to() / 8).abs_diff(enemy_king_sq / 8) <= 2;
+
+            if depth >= 3
+                && moves_searched >= 3
+                && !in_check
+                && !is_cap
+                && !is_promo
+                && !queen_near_enemy_king
+            {
                 let mut lmr = (0.85 + (depth as f32).ln() * (moves_searched as f32).ln() / 1.95) as i32;
                 if !is_pv { lmr += 1; }
                 if cut_node { lmr += 1; }
                 if !improving { lmr += 1; }
                 if Some(m) == killer1 || Some(m) == killer2 { lmr -= 1; }
-                let moving_piece = board.mailbox[m.from()] as usize;
                 if moving_piece < 6 {
                     let mut quiet_score = state.history[moving_piece][m.to()];
                     if ply > 0 {
