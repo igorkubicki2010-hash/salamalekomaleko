@@ -1806,6 +1806,12 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
     let mut best_move = None;
     let mut prev_score = 0;
 
+    // Root-only diagnostics: compare completed iterations to see whether
+    // the principal decision is stabilising as search depth increases.
+    let mut diag_prev_move: Option<String> = None;
+    let mut diag_prev_score: Option<i32> = None;
+    let mut diag_prev_pv: Option<String> = None;
+
     let mut depth = 1i32;
     while depth <= state.max_depth {
         let search_depth = if (thread_id % 2 == 1) && (depth % 2 == 0) {
@@ -1881,6 +1887,37 @@ fn search_root(board: &Board, state: &mut SearchState, thread_id: usize) -> Opti
                     .join(" ")
             };
             println!("info depth {} score cp {} nodes {} time {} nps {} pv {}", search_depth, score, total_nodes, elapsed, nps, pv);
+
+            let pv_moves: Vec<&str> = pv.split_whitespace().collect();
+            let current_move = pv_moves.first().copied().unwrap_or("-").to_string();
+            let move_changed = diag_prev_move
+                .as_ref()
+                .map_or(false, |previous| previous != &current_move);
+            let score_delta = diag_prev_score.map_or(0, |previous| score - previous);
+            let common_pv = diag_prev_pv.as_ref().map_or(0, |previous| {
+                previous
+                    .split_whitespace()
+                    .zip(pv_moves.iter().copied())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            let pv_changed = diag_prev_pv.as_ref().map_or(false, |previous| previous != &pv);
+
+            println!(
+                "info string time_diag depth {} move {} move_changed {} score_delta {} pv_changed {} common_pv {} pv_len {} elapsed_ms {}",
+                search_depth,
+                current_move,
+                move_changed,
+                score_delta,
+                pv_changed,
+                common_pv,
+                pv_moves.len(),
+                elapsed
+            );
+
+            diag_prev_move = Some(current_move);
+            diag_prev_score = Some(score);
+            diag_prev_pv = Some(pv);
         }
 
         if timed_out {
